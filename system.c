@@ -25,6 +25,12 @@ static const struct blobmsg_policy tunnel_attrs[__TUNNEL_ATTR_MAX] = {
 	[TUNNEL_ATTR_TTL] = { .name = "ttl", .type = BLOBMSG_TYPE_INT32 },
 	[TUNNEL_ATTR_TOS] = { .name = "tos", .type = BLOBMSG_TYPE_STRING },
 	[TUNNEL_ATTR_LINK] = { .name = "link", .type = BLOBMSG_TYPE_STRING },
+	[TUNNEL_ATTR_ENCAP] = { .name = "encap", .type = BLOBMSG_TYPE_STRING },
+	[TUNNEL_ATTR_ENCAP_SPORT] = { .name = "encap_sport", .type = BLOBMSG_TYPE_INT32 },
+	[TUNNEL_ATTR_ENCAP_DPORT] = { .name = "encap_dport", .type = BLOBMSG_TYPE_INT32 },
+	[TUNNEL_ATTR_ENCAP_CSUM] = { .name = "encap_csum", .type = BLOBMSG_TYPE_BOOL },
+	[TUNNEL_ATTR_ENCAP_CSUM6] = { .name = "encap_csum6", .type = BLOBMSG_TYPE_BOOL },
+	[TUNNEL_ATTR_ENCAP_REMCSUM] = { .name = "encap_remcsum", .type = BLOBMSG_TYPE_BOOL },
 	[TUNNEL_ATTR_DATA] = { .name = "data", .type = BLOBMSG_TYPE_TABLE },
 };
 

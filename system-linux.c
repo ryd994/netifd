@@ -4699,6 +4699,59 @@ static int tunnel_ioctl(const char *name, int cmd, void *p)
 }
 
 #ifdef IFLA_IPTUN_MAX
+#define IP6_FLOWINFO_TCLASS	htonl(0x0FF00000)
+
+static int
+system_add_tunnel_encap(struct nl_msg *nlm, struct blob_attr **tb,
+			int type_attr, int flags_attr, int sport_attr,
+			int dport_attr)
+{
+	struct blob_attr *cur;
+	const char *encap;
+	uint16_t type, flags = 0;
+	unsigned int port;
+
+	if (!(cur = tb[TUNNEL_ATTR_ENCAP]))
+		return 0;
+
+	encap = blobmsg_get_string(cur);
+	if (!strcmp(encap, "none"))
+		type = TUNNEL_ENCAP_NONE;
+	else if (!strcmp(encap, "fou"))
+		type = TUNNEL_ENCAP_FOU;
+	else if (!strcmp(encap, "gue"))
+		type = TUNNEL_ENCAP_GUE;
+	else
+		return -EINVAL;
+
+	if ((cur = tb[TUNNEL_ATTR_ENCAP_CSUM]) && blobmsg_get_bool(cur))
+		flags |= TUNNEL_ENCAP_FLAG_CSUM;
+	if ((cur = tb[TUNNEL_ATTR_ENCAP_CSUM6]) && blobmsg_get_bool(cur))
+		flags |= TUNNEL_ENCAP_FLAG_CSUM6;
+	if ((cur = tb[TUNNEL_ATTR_ENCAP_REMCSUM]) && blobmsg_get_bool(cur))
+		flags |= TUNNEL_ENCAP_FLAG_REMCSUM;
+
+	nla_put_u16(nlm, type_attr, type);
+	if (flags)
+		nla_put_u16(nlm, flags_attr, flags);
+
+	if ((cur = tb[TUNNEL_ATTR_ENCAP_SPORT])) {
+		port = blobmsg_get_u32(cur);
+		if (!port || port > 65535)
+			return -EINVAL;
+		nla_put_u16(nlm, sport_attr, htons(port));
+	}
+
+	if ((cur = tb[TUNNEL_ATTR_ENCAP_DPORT])) {
+		port = blobmsg_get_u32(cur);
+		if (!port || port > 65535)
+			return -EINVAL;
+		nla_put_u16(nlm, dport_attr, htons(port));
+	}
+
+	return 0;
+}
+
 static int system_add_ip6_tunnel(const char *name, const unsigned int link,
 				 struct blob_attr **tb)
 {
@@ -4707,6 +4760,7 @@ static int system_add_ip6_tunnel(const char *name, const unsigned int link,
 	struct ifinfomsg ifi = { .ifi_family = AF_UNSPEC };
 	struct blob_attr *cur;
 	int ret = 0, ttl = 0;
+	uint32_t flowinfo = 0, flags = IP6_TNL_F_IGN_ENCAP_LIMIT;
 
 	if (!nlm)
 		return -1;
@@ -4739,6 +4793,21 @@ static int system_add_ip6_tunnel(const char *name, const unsigned int link,
 	nla_put_u8(nlm, IFLA_IPTUN_PROTO, IPPROTO_IPIP);
 	nla_put_u8(nlm, IFLA_IPTUN_TTL, (ttl) ? ttl : 64);
 
+	if ((cur = tb[TUNNEL_ATTR_TOS])) {
+		unsigned int tos;
+		char *str = blobmsg_get_string(cur);
+
+		if (!strcmp(str, "inherit")) {
+			flags |= IP6_TNL_F_USE_ORIG_TCLASS;
+		} else {
+			if (!system_tos_aton(str, &tos)) {
+				ret = -EINVAL;
+				goto failure;
+			}
+			flowinfo |= htonl(tos << 20) & IP6_FLOWINFO_TCLASS;
+		}
+	}
+
 	struct in6_addr in6buf;
 	if ((cur = tb[TUNNEL_ATTR_LOCAL])) {
 		if (inet_pton(AF_INET6, blobmsg_data(cur), &in6buf) < 1) {
@@ -4756,9 +4825,15 @@ static int system_add_ip6_tunnel(const char *name, const unsigned int link,
 		nla_put(nlm, IFLA_IPTUN_REMOTE, sizeof(in6buf), &in6buf);
 	}
 
+	ret = system_add_tunnel_encap(nlm, tb, IFLA_IPTUN_ENCAP_TYPE,
+				      IFLA_IPTUN_ENCAP_FLAGS,
+				      IFLA_IPTUN_ENCAP_SPORT,
+				      IFLA_IPTUN_ENCAP_DPORT);
+	if (ret)
+		goto failure;
+
 	if ((cur = tb[TUNNEL_ATTR_DATA])) {
 		struct blob_attr *tb_data[__IPIP6_DATA_ATTR_MAX];
-		uint32_t tun_flags = IP6_TNL_F_IGN_ENCAP_LIMIT;
 
 		blobmsg_parse_attr(ipip6_data_attr_list.params, __IPIP6_DATA_ATTR_MAX,
 				   tb_data, cur);
@@ -4776,7 +4851,7 @@ static int system_add_ip6_tunnel(const char *name, const unsigned int link,
 				}
 
 				nla_put_u8(nlm, IFLA_IPTUN_ENCAP_LIMIT, encap_limit);
-				tun_flags &= ~IP6_TNL_F_IGN_ENCAP_LIMIT;
+				flags &= ~IP6_TNL_F_IGN_ENCAP_LIMIT;
 			}
 		}
 
@@ -4855,9 +4930,108 @@ static int system_add_ip6_tunnel(const char *name, const unsigned int link,
 			nla_nest_end(nlm, fmrs);
 		}
 #endif
-		if (tun_flags)
-			nla_put_u32(nlm, IFLA_IPTUN_FLAGS, tun_flags);
 	}
+
+	if (flowinfo)
+		nla_put_u32(nlm, IFLA_IPTUN_FLOWINFO, flowinfo);
+	if (flags)
+		nla_put_u32(nlm, IFLA_IPTUN_FLAGS, flags);
+
+	nla_nest_end(nlm, infodata);
+	nla_nest_end(nlm, linkinfo);
+
+	return system_rtnl_call(nlm);
+
+failure:
+	nlmsg_free(nlm);
+	return ret;
+}
+
+static int system_add_ipip_tunnel(const char *name, const unsigned int link,
+				  struct blob_attr **tb)
+{
+	struct nl_msg *nlm = nlmsg_alloc_simple(RTM_NEWLINK,
+				NLM_F_REQUEST | NLM_F_REPLACE | NLM_F_CREATE);
+	struct ifinfomsg ifi = { .ifi_family = AF_UNSPEC };
+	struct blob_attr *cur;
+	struct in_addr inbuf;
+	bool set_df = true;
+	int ret = 0, ttl = 0;
+
+	if (!nlm)
+		return -1;
+
+	nlmsg_append(nlm, &ifi, sizeof(ifi), 0);
+	nla_put_string(nlm, IFLA_IFNAME, name);
+	if (link)
+		nla_put_u32(nlm, IFLA_LINK, link);
+
+	struct nlattr *linkinfo = nla_nest_start(nlm, IFLA_LINKINFO);
+	if (!linkinfo) {
+		ret = -ENOMEM;
+		goto failure;
+	}
+
+	nla_put_string(nlm, IFLA_INFO_KIND, "ipip");
+	struct nlattr *infodata = nla_nest_start(nlm, IFLA_INFO_DATA);
+	if (!infodata) {
+		ret = -ENOMEM;
+		goto failure;
+	}
+
+	if (link)
+		nla_put_u32(nlm, IFLA_IPTUN_LINK, link);
+
+	nla_put_u8(nlm, IFLA_IPTUN_PROTO, IPPROTO_IPIP);
+
+	if ((cur = tb[TUNNEL_ATTR_TTL]))
+		ttl = blobmsg_get_u32(cur);
+	if (ttl)
+		nla_put_u8(nlm, IFLA_IPTUN_TTL, ttl);
+
+	if ((cur = tb[TUNNEL_ATTR_TOS])) {
+		unsigned int tos;
+		char *str = blobmsg_get_string(cur);
+
+		if (!strcmp(str, "inherit"))
+			tos = 1;
+		else if (!system_tos_aton(str, &tos)) {
+			ret = -EINVAL;
+			goto failure;
+		}
+		nla_put_u8(nlm, IFLA_IPTUN_TOS, tos);
+	}
+
+	if ((cur = tb[TUNNEL_ATTR_LOCAL])) {
+		if (inet_pton(AF_INET, blobmsg_data(cur), &inbuf) < 1) {
+			ret = -EINVAL;
+			goto failure;
+		}
+		nla_put(nlm, IFLA_IPTUN_LOCAL, sizeof(inbuf), &inbuf);
+	}
+
+	if ((cur = tb[TUNNEL_ATTR_REMOTE])) {
+		if (inet_pton(AF_INET, blobmsg_data(cur), &inbuf) < 1) {
+			ret = -EINVAL;
+			goto failure;
+		}
+		nla_put(nlm, IFLA_IPTUN_REMOTE, sizeof(inbuf), &inbuf);
+	}
+
+	if ((cur = tb[TUNNEL_ATTR_DF]))
+		set_df = blobmsg_get_bool(cur);
+	if (!set_df && ttl) {
+		ret = -EINVAL;
+		goto failure;
+	}
+	nla_put_u8(nlm, IFLA_IPTUN_PMTUDISC, set_df);
+
+	ret = system_add_tunnel_encap(nlm, tb, IFLA_IPTUN_ENCAP_TYPE,
+				      IFLA_IPTUN_ENCAP_FLAGS,
+				      IFLA_IPTUN_ENCAP_SPORT,
+				      IFLA_IPTUN_ENCAP_DPORT);
+	if (ret)
+		goto failure;
 
 	nla_nest_end(nlm, infodata);
 	nla_nest_end(nlm, linkinfo);
@@ -4871,7 +5045,6 @@ failure:
 #endif
 
 #ifdef IFLA_IPTUN_MAX
-#define IP6_FLOWINFO_TCLASS	htonl(0x0FF00000)
 static int system_add_gre_tunnel(const char *name, const char *kind,
 				 const unsigned int link, struct blob_attr **tb, bool v6)
 {
@@ -4985,6 +5158,13 @@ static int system_add_gre_tunnel(const char *name, const char *kind,
 			}
 		}
 	}
+
+	ret = system_add_tunnel_encap(nlm, tb, IFLA_GRE_ENCAP_TYPE,
+				      IFLA_GRE_ENCAP_FLAGS,
+				      IFLA_GRE_ENCAP_SPORT,
+				      IFLA_GRE_ENCAP_DPORT);
+	if (ret)
+		goto failure;
 
 	if (v6) {
 		struct in6_addr in6buf;
@@ -5668,6 +5848,10 @@ int system_add_ip_tunnel(const struct device *dev, struct blob_attr *attr)
 #endif
 #endif
 	} else if (!strcmp(str, "ipip")) {
+#ifdef IFLA_IPTUN_MAX
+		if (tb[TUNNEL_ATTR_ENCAP])
+			return system_add_ipip_tunnel(dev->ifname, link, tb);
+#endif
 		return system_add_proto_tunnel(dev->ifname, IPPROTO_IPIP, link, tb);
 	}
 	else
